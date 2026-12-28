@@ -1,0 +1,35 @@
+# Plaintext working copy — never commit
+/keys/
+/documents/
+/vault/
+/.identity.txt
+/.keys-open
+/se-identity.txt
+*.tmp
+.DS_Store
+
+# Plaintext secret files anywhere (gitleaks also blocks these in pre-commit)
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.jks
+*.keystore
+*.ppk
+*.kdbx
+*.mobileprovision
+*.ovpn
+*.tar
+*.tgz
+*.gz
+*.zip
+.env
+.env.*
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+
+# Encrypted artifacts stay local (backed up to USB via `task backup`)
+*.age

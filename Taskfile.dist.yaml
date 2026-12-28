@@ -1,0 +1,264 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+set: [errexit, nounset, pipefail]
+
+env:
+  AGE_PQC_REQUIRED: "YES"
+
+vars:
+  KEYS_ARCHIVE: vault/keys.tar.gz.age
+  BACKUP_DIR: '{{.BACKUP_DIR | default "/Volumes/BACKUP/encrypted"}}'
+  # keys/ and documents/ always exist; "open" means they contain files
+  HAS_KEYS: '[ -n "$(find keys -mindepth 1 ! -name .DS_Store 2>/dev/null | head -1)" ]'
+  HAS_DOCUMENTS: '[ -n "$(find documents -mindepth 1 ! -name .DS_Store 2>/dev/null | head -1)" ]'
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task -l
+
+  init:
+    desc: Install brew + mise dependencies, git hooks, and working directories
+    cmds:
+      - brew bundle
+      - mise trust --yes
+      - mise install
+      - lefthook install
+      - mkdir -p keys documents vault
+
+  check:
+    desc: Scan git history for leaked secrets
+    cmds:
+      - gitleaks git --redact --verbose --no-banner
+
+  # --- Recipients -------------------------------------------------------------
+
+  yubikey:keygen:
+    desc: Generate a post-quantum age identity on the plugged-in YubiKey
+    interactive: true
+    cmds:
+      - age-plugin-yubikey --generate --type tagpq
+
+  yubikey:recipient:
+    desc: Append the plugged-in YubiKey's recipients to recipients.txt (pass -- --slot N to pick one slot)
+    cmds:
+      - age-plugin-yubikey --list {{.CLI_ARGS}} >> recipients.txt
+
+  touchid:keygen:
+    desc: Generate a post-quantum Touch ID key in this Mac's Secure Enclave and add its recipient
+    interactive: true
+    preconditions:
+      - sh: test ! -e se-identity.txt
+        msg: "se-identity.txt already exists"
+    cmds:
+      - age-plugin-se keygen --pq --access-control any-biometry -o se-identity.txt
+      - age-plugin-se recipients --pq -i se-identity.txt >> recipients.txt
+
+  identity:
+    internal: true
+    cmds:
+      - age-plugin-yubikey --identity > .identity.txt
+      - if [ -f se-identity.txt ]; then cat se-identity.txt >> .identity.txt; fi
+      - grep -q '^AGE-' .identity.txt || { echo "No YubiKey connected and no se-identity.txt" >&2; exit 1; }
+      - echo "Touch the YubiKey when it blinks (~15s timeout) or use Touch ID"
+
+  recipients:
+    internal: true
+    preconditions:
+      - sh: test -f recipients.txt && grep -q '^age1' recipients.txt
+        msg: "No recipients in recipients.txt (run: task yubikey:recipient)"
+
+  # --- Keys: keys/ <-> vault/keys.tar.gz.age (one archive) ---------------------
+
+  keys:open:
+    desc: Decrypt vault/keys.tar.gz.age into keys/
+    interactive: true
+    preconditions:
+      - sh: test -f {{.KEYS_ARCHIVE}}
+        msg: "{{.KEYS_ARCHIVE}} not found"
+      - sh: "! {{.HAS_KEYS}}"
+        msg: "keys/ isn't empty; lock it first (move new files aside, open, then add them back)"
+    cmds:
+      - task: identity
+      - mkdir -p keys
+      - age -d -i .identity.txt {{.KEYS_ARCHIVE}} | tar -xzf - -C keys
+      # Marks keys/ as a full copy of the archive, so encrypting may replace it
+      - touch .keys-open
+
+  keys:encrypt:
+    desc: Encrypt keys/ into vault/keys.tar.gz.age
+    preconditions:
+      - sh: "{{.HAS_KEYS}}"
+        msg: "keys/ is empty"
+      - sh: test ! -f {{.KEYS_ARCHIVE}} || test -f .keys-open
+        msg: "keys/ wasn't opened from {{.KEYS_ARCHIVE}}; encrypting would replace the archive. Move files aside, run 'task keys:open', then add them back"
+    cmds:
+      - task: recipients
+      - mkdir -p vault
+      - tar -czf - -C keys . | age -R recipients.txt -o {{.KEYS_ARCHIVE}}.tmp
+      - mv {{.KEYS_ARCHIVE}}.tmp {{.KEYS_ARCHIVE}}
+
+  keys:verify:
+    desc: Check vault/keys.tar.gz.age decrypts and contains every file in keys/
+    interactive: true
+    cmds:
+      - task: identity
+      - >-
+        diff <(age -d -i .identity.txt {{.KEYS_ARCHIVE}} | tar -tzf - | sed 's:/$::' | sort)
+        <(cd keys && find . | sort)
+
+  keys:clean:
+    desc: Permanently delete the contents of keys/ (only if encrypted and verified)
+    preconditions:
+      - sh: "{{.HAS_KEYS}}"
+        msg: "keys/ is empty"
+      - sh: test -f {{.KEYS_ARCHIVE}} && test -z "$(find keys -mindepth 1 -newer {{.KEYS_ARCHIVE}} | head -1)"
+        msg: "keys/ has changes newer than {{.KEYS_ARCHIVE}}; run 'task keys:lock'"
+    cmds:
+      - task: keys:verify
+      - find keys -mindepth 1 -delete
+      - rm -f .keys-open
+
+  keys:lock:
+    desc: Encrypt keys/, verify, and delete the plaintext
+    cmds:
+      - task: keys:encrypt
+      - task: keys:clean
+
+  # --- Documents: documents/<path> <-> vault/documents/<path>.age (per file) ---
+
+  documents:list:
+    desc: List encrypted documents
+    cmds:
+      - test -d vault/documents || exit 0; cd vault/documents && find . -type f -name '*.age' | sed -e 's:^\./::' -e 's:\.age$::' | sort
+
+  documents:open:
+    desc: "Decrypt one document into documents/ (task documents:open -- <path>)"
+    interactive: true
+    requires:
+      vars: [CLI_ARGS]
+    preconditions:
+      - sh: test -f vault/documents/{{.CLI_ARGS}}.age
+        msg: "vault/documents/{{.CLI_ARGS}}.age not found (see: task documents:list)"
+      - sh: test ! -e documents/{{.CLI_ARGS}}
+        msg: "documents/{{.CLI_ARGS}} already exists"
+    cmds:
+      - task: identity
+      - mkdir -p "$(dirname documents/{{.CLI_ARGS}})"
+      - age -d -i .identity.txt -o documents/{{.CLI_ARGS}} vault/documents/{{.CLI_ARGS}}.age
+      # Match the .age mtime so an unedited file isn't re-encrypted on lock
+      - touch -r vault/documents/{{.CLI_ARGS}}.age documents/{{.CLI_ARGS}}
+
+  documents:encrypt:
+    desc: Encrypt new or changed files in documents/ to vault/documents/<path>.age
+    preconditions:
+      - sh: "{{.HAS_DOCUMENTS}}"
+        msg: "documents/ is empty"
+    cmds:
+      - task: recipients
+      - |
+        find documents -type f ! -name .DS_Store -exec sh -ec '
+          for f; do
+            out="vault/$f.age"
+            [ -f "$out" ] && ! [ "$f" -nt "$out" ] && continue
+            mkdir -p "$(dirname "$out")"
+            age -R recipients.txt -o "$out.tmp" "$f"
+            mv "$out.tmp" "$out"
+            echo "encrypted $f"
+          done' sh {} +
+
+  documents:clean:
+    desc: Permanently delete the contents of documents/ (only if every file is encrypted)
+    preconditions:
+      - sh: "{{.HAS_DOCUMENTS}}"
+        msg: "documents/ is empty"
+      - sh: >-
+          find documents -type f ! -name .DS_Store -exec sh -c '
+          for f; do [ -f "vault/$f.age" ] && ! [ "$f" -nt "vault/$f.age" ] || exit 1; done' sh {} +
+        msg: "documents/ has files not encrypted yet; run 'task documents:lock'"
+    cmds:
+      - find documents -mindepth 1 -delete
+
+  documents:lock:
+    desc: Encrypt documents/ and delete the plaintext
+    cmds:
+      - task: documents:encrypt
+      - task: documents:clean
+
+  # --- All ---------------------------------------------------------------------
+
+  lock:
+    desc: Lock everything that's open (keys/ and documents/)
+    cmds:
+      - task: keys:lock
+        if: "{{.HAS_KEYS}}"
+      - task: documents:lock
+        if: "{{.HAS_DOCUMENTS}}"
+
+  vault:check:
+    desc: Verify every .age file in vault/ uses post-quantum encryption
+    cmds:
+      - |
+        non_pq=0
+        total=0
+        while IFS= read -r -d '' f; do
+          total=$((total + 1))
+          if ! age-inspect --json "$f" | grep -Eq '"postquantum":[[:space:]]*"yes"'; then
+            echo "NOT PQ: $f"
+            non_pq=$((non_pq + 1))
+          fi
+        done < <(find vault -type f -name '*.age' -print0 | sort -z)
+        echo "$((total - non_pq))/$total files are post-quantum"
+        [ "$non_pq" -eq 0 ]
+
+  vault:reencrypt:
+    desc: Re-encrypt non-PQ files in vault/ to current recipients.txt (set ALL=1 to re-encrypt all)
+    interactive: true
+    cmds:
+      - task: identity
+      - task: recipients
+      - |
+        files=()
+        while IFS= read -r -d '' f; do
+          files+=("$f")
+        done < <(find vault -type f -name '*.age' -print0 | sort -z)
+        total=${#files[@]}
+        i=0
+        for f in "${files[@]}"; do
+          i=$((i + 1))
+          if [ "${ALL:-0}" != "1" ] && age-inspect --json "$f" | grep -Eq '"postquantum":[[:space:]]*"yes"'; then
+            continue
+          fi
+          echo "[$i/$total] $f"
+          out="$f.tmp"
+          if AGE_PQC_REQUIRED=ALLOW_ONLY_DECRYPT age -d -i .identity.txt "$f" \
+            | AGE_PQC_REQUIRED=YES age -R recipients.txt -o "$out"; then
+            mv "$out" "$f"
+          else
+            rm -f "$out"
+            exit 1
+          fi
+        done
+
+  backup:
+    desc: Mirror the repo and vault/ to the backup drive (excluding plaintext and local identities)
+    preconditions:
+      - sh: test -d "$(dirname "{{.BACKUP_DIR}}")"
+        msg: "Backup drive not mounted: parent of {{.BACKUP_DIR}} does not exist"
+      - sh: test -d vault
+        msg: "vault/ does not exist"
+    cmds:
+      - mkdir -p "{{.BACKUP_DIR}}"
+      - >-
+        rsync -rt --delete --modify-window=1 --itemize-changes
+        --exclude=/keys/
+        --exclude=/documents/
+        --exclude=/.identity.txt
+        --exclude=/.keys-open
+        --exclude=/se-identity.txt
+        --exclude=.DS_Store
+        --exclude='._*'
+        --exclude='*.tmp'
+        ./ "{{.BACKUP_DIR}}/"

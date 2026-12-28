@@ -1,0 +1,8 @@
+#: schema https://mise.en.dev/schema/mise.json
+
+[tools]
+age = "latest"
+age-plugin-yubikey = "latest"
+gitleaks = "latest"
+lefthook = "latest"
+task = "latest"

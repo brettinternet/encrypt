@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+# Block secret files by name, regardless of content. Nothing secret is committed:
+# plaintext lives in keys/ and documents/, ciphertext in vault/ (all gitignored).
+[[rules]]
+id = "secret-file"
+description = "Secret key, credential, or encrypted file"
+path = '''(?i)(\.(age|p8|p12|pfx|pem|key|jks|keystore|ppk|kdbx|mobileprovision|ovpn|tar|tgz|gz|zip)|(^|/)(id_(rsa|dsa|ecdsa|ed25519)|\.env(\..+)?|\.identity\.txt|se-identity\.txt))$'''
+
+[[rules]]
+id = "secret-dir"
+description = "File from keys/, documents/, vault/, or secrets/"
+path = '''(^|/)(keys|documents|vault|secrets)/'''
